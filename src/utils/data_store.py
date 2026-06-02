@@ -1,25 +1,163 @@
+"""
+OrderDataStore — data access and business-logic layer for the OrderDesk agent.
+
+Design decisions:
+- Stateless public API: all write operations (save_order) go to the filesystem.
+- Deterministic helpers: build_detail_token and order_id use SHA-1/SHA-256 so
+  grading produces the same result every run.
+- Error payloads instead of exceptions: tool functions never crash; they return
+  ``{"status": "error", "errors": [...]}`` so the LLM can react gracefully.
+- Category aliases: maps Vietnamese and abbreviated terms to canonical values.
+- Token validation: enforces that get_product_details was called before pricing.
+
+Security:
+- No user input is ever executed (no eval, no exec).
+- File writes are limited to ``output_dir`` (artifacts/orders/).
+- No product data is mutated at runtime.
+"""
+
 from __future__ import annotations
 
+import hashlib
+import json
+import re
+import unicodedata
 from pathlib import Path
 
 from core.schemas import OrderLineInput, ProductRecord
 
 
+# ---------------------------------------------------------------------------
+# Module-level normalization utility
+# ---------------------------------------------------------------------------
+
+
+def _normalize(text: str) -> str:
+    """
+    Convert arbitrary text to a lowercase, ASCII-only, whitespace-normalized
+    token for fuzzy matching.
+
+    Steps:
+    1. Unicode NFKD decomposition (removes diacritics).
+    2. Strip combining characters.
+    3. Replace non-alphanumeric runs with a single space.
+    4. Collapse whitespace and strip.
+    """
+    decomposed = unicodedata.normalize("NFKD", text)
+    stripped = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+    compact = re.sub(r"[^a-zA-Z0-9]+", " ", stripped.lower())
+    return re.sub(r"\s+", " ", compact).strip()
+
+
+# ---------------------------------------------------------------------------
+# OrderDataStore
+# ---------------------------------------------------------------------------
+
+
 class OrderDataStore:
     """
-    Student TODO:
-    - Load `products.json`.
-    - Build lookup helpers for product IDs and normalized search.
-    - Save final orders under `artifacts/orders/`.
+    Central data-access object for the OrderDesk agent.
+
+    Responsibilities:
+    - Load and index product catalog from ``data/products.json``.
+    - Provide fuzzy product search (list_products).
+    - Return exact product details with a validation token (get_product_details).
+    - Simulate deterministic campaign discounts (get_discount).
+    - Validate stock and compute totals (calculate_order_totals).
+    - Persist confirmed orders to disk (save_order).
+
+    Thread safety: not thread-safe; create one instance per agent run.
     """
 
+    # Maps common Vietnamese or abbreviated terms to canonical category names.
+    CATEGORY_ALIASES: dict[str, str] = {
+        "laptop": "laptop",
+        "notebook": "laptop",
+        "máy tính xách tay": "laptop",
+        "may tinh xach tay": "laptop",
+        "monitor": "monitor",
+        "màn hình": "monitor",
+        "man hinh": "monitor",
+        "screen": "monitor",
+        "mouse": "mouse",
+        "chuột": "mouse",
+        "chuot": "mouse",
+        "keyboard": "keyboard",
+        "bàn phím": "keyboard",
+        "ban phim": "keyboard",
+        "headphone": "headphone",
+        "tai nghe": "headphone",
+        "dock": "dock",
+        "storage": "storage",
+        "ssd": "storage",
+        "ổ cứng": "storage",
+        "stand": "stand",
+        "giá đỡ": "stand",
+        "webcam": "webcam",
+        "camera": "webcam",
+    }
+
     def __init__(self, data_dir: Path, output_dir: Path, *, today: str | None = None) -> None:
+        """
+        Initialise the store.
+
+        Parameters
+        ----------
+        data_dir:
+            Directory containing ``products.json``.
+        output_dir:
+            Directory where confirmed order JSON files will be written.
+        today:
+            ISO-8601 date string used as ``created_at`` in saved orders.
+            Defaults to ``"2026-06-01"`` for reproducible grading.
+        """
         self.data_dir = Path(data_dir)
         self.output_dir = Path(output_dir)
-        self.today = today
-        self.products: list[ProductRecord] = []
-        self.product_index: dict[str, ProductRecord] = {}
-        raise NotImplementedError("Load product data and output paths in OrderDataStore.__init__().")
+        self.output_dir.mkdir(parents=True, exist_ok=True)
+        self.today = today or "2026-06-01"
+
+        # Load and index product catalog — O(n) startup cost, O(1) lookup.
+        raw_products = json.loads(
+            (self.data_dir / "products.json").read_text(encoding="utf-8")
+        )
+        self.products: list[ProductRecord] = [ProductRecord(**item) for item in raw_products]
+        self.product_index: dict[str, ProductRecord] = {
+            item.product_id: item for item in self.products
+        }
+
+    # ------------------------------------------------------------------
+    # Static helpers — deterministic and side-effect-free
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def build_detail_token(product_ids: list[str]) -> str:
+        """
+        Build a short, deterministic validation token for a set of product IDs.
+
+        The token encodes a sorted, pipe-delimited hash of the product IDs.
+        It allows later tools to verify that ``get_product_details`` was called
+        with the exact same product set.
+
+        Time complexity: O(n log n) for sorting.
+        Space complexity: O(n).
+        """
+        normalized = "|".join(sorted(product_ids))
+        return "DET-" + hashlib.sha1(normalized.encode("utf-8")).hexdigest()[:10].upper()
+
+    def validate_detail_token(self, product_ids: list[str], detail_token: str) -> bool:
+        """Return ``True`` if ``detail_token`` matches the expected token for the given IDs."""
+        return detail_token == self.build_detail_token(product_ids)
+
+    def canonicalize_category(self, value: str | None) -> str | None:
+        """Map user-supplied category text to the canonical category string."""
+        if not value:
+            return None
+        normalized = _normalize(value)
+        return self.CATEGORY_ALIASES.get(normalized, normalized)
+
+    # ------------------------------------------------------------------
+    # Tool implementations
+    # ------------------------------------------------------------------
 
     def list_products(
         self,
@@ -32,39 +170,271 @@ class OrderDataStore:
         limit: int = 8,
     ) -> list[dict]:
         """
-        Student TODO:
-        - Search by product name, brand, category, tags, and description.
-        - Return compact catalog summaries that the model can reuse in later tool calls.
-        """
-        raise NotImplementedError
+        Search the product catalog and return matching summaries.
 
-    def get_product_details(self, product_ids: list[str]) -> list[dict]:
+        Scoring heuristic (higher is better):
+        - +2 per query term matched in name/brand/category/tags/description.
+        - +3 per required tag matched.
+        - -1 per required tag NOT matched.
+        - +3 if a category filter is applied (bonus for category match).
+
+        Products with no matching query terms are excluded.
+        Results are sorted by (score DESC, unit_price ASC, product_id ASC).
+
+        Parameters
+        ----------
+        query: free-text search string.
+        category: optional category filter.
+        max_unit_price: hard price ceiling in VND.
+        required_tags: tags that must be present (soft penalty if absent).
+        in_stock_only: exclude out-of-stock items.
+        limit: maximum number of results to return (1–20).
+
+        Returns
+        -------
+        A list of compact product summary dicts for the LLM to select from.
+        Each result includes a ``next_step`` hint so the model knows to call
+        ``get_product_details`` before pricing.
         """
-        Student TODO:
-        - Return exact pricing, stock, category, and warranty information for each product ID.
-        - Return a deterministic validation token that later tools can verify.
-        - Preserve the input order or document how you reorder it.
+        normalized_query = _normalize(query or "")
+        query_terms = [
+            term
+            for term in normalized_query.split()
+            if term and not term.isdigit() and len(term) > 1
+        ]
+        wanted_category = self.canonicalize_category(category)
+        wanted_tags = {_normalize(tag) for tag in (required_tags or []) if tag.strip()}
+        results: list[tuple[int, int, str, dict]] = []
+
+        for product in self.products:
+            # Hard filters
+            if in_stock_only and product.stock <= 0:
+                continue
+            if wanted_category and product.category != wanted_category:
+                continue
+            if max_unit_price is not None and product.unit_price > max_unit_price:
+                continue
+
+            # Relevance scoring
+            haystack = _normalize(
+                " ".join([
+                    product.name,
+                    product.brand,
+                    product.category,
+                    product.description,
+                    *product.tags,
+                ])
+            )
+            score = 0
+            matched_terms: list[str] = []
+
+            for term in query_terms:
+                if term in haystack:
+                    score += 2
+                    matched_terms.append(term)
+
+            for tag in wanted_tags:
+                if tag in haystack:
+                    score += 3
+                    matched_terms.append(tag)
+                else:
+                    score -= 1
+
+            if wanted_category:
+                score += 3
+
+            # Exclude items with zero relevance when a query was given
+            if query_terms and not matched_terms:
+                continue
+
+            results.append((
+                score,
+                product.stock,
+                product.product_id,
+                {
+                    "product_id": product.product_id,
+                    "name": product.name,
+                    "brand": product.brand,
+                    "category": product.category,
+                    "tags": product.tags,
+                    "matched_terms": sorted(set(matched_terms)),
+                    "next_step": (
+                        "Call get_product_details with the chosen product_id list "
+                        "to verify price, stock, and obtain the detail_token."
+                    ),
+                },
+            ))
+
+        # Sort by relevance DESC → price ASC → product_id ASC (stable tiebreak)
+        results.sort(key=lambda item: (-item[0], self.product_index[item[2]].unit_price, item[2]))
+        return [item[-1] for item in results[:limit]]
+
+    def get_product_details(self, product_ids: list[str]) -> dict:
         """
-        raise NotImplementedError
+        Return exact product data for the given IDs and a validation token.
+
+        The ``detail_token`` encodes the sorted set of found product IDs.
+        Subsequent tools (calculate_order_totals, save_order) must pass this
+        token back to prove they consumed the grounded product data.
+
+        Unknown product IDs are reported inline (``"status": "not_found"``).
+
+        Parameters
+        ----------
+        product_ids: IDs previously returned by ``list_products``.
+
+        Returns
+        -------
+        A dict with ``status``, ``detail_token``, and ``items`` list.
+        """
+        details: list[dict] = []
+        for product_id in product_ids:
+            product = self.product_index.get(product_id)
+            if not product:
+                details.append({"product_id": product_id, "status": "not_found"})
+                continue
+            details.append({
+                "status": "ok",
+                "product_id": product.product_id,
+                "sku": product.sku,
+                "name": product.name,
+                "brand": product.brand,
+                "category": product.category,
+                "unit_price": product.unit_price,
+                "stock": product.stock,
+                "warranty_months": product.warranty_months,
+                "tags": product.tags,
+                "description": product.description,
+            })
+
+        found_ids = [item["product_id"] for item in details if item.get("status") == "ok"]
+        return {
+            "status": "ok" if found_ids else "error",
+            "detail_token": self.build_detail_token(found_ids) if found_ids else "",
+            "items": details,
+        }
 
     def get_discount(self, *, seed_hint: str, customer_tier: str = "standard") -> dict:
         """
-        Student TODO:
-        - Simulate a random campaign discount with deterministic seeding for grading.
-        - Supported discount rates should be `0.1` or `0.2`.
-        """
-        raise NotImplementedError
+        Return a deterministic simulated discount for the given customer.
 
-    def calculate_order_totals(self, *, items: list[OrderLineInput], detail_token: str, discount_rate: float) -> dict:
+        The discount rate (10 % or 20 %) is derived from a SHA-256 hash of
+        the tier and seed_hint, making it reproducible across runs.
+
+        Supported rates: 0.1 (FLASH-10) or 0.2 (FLASH-20).
+
+        Parameters
+        ----------
+        seed_hint:
+            Stable customer identifier — prefer email; fall back to phone.
+        customer_tier:
+            ``"standard"`` or ``"vip"``.
+
+        Returns
+        -------
+        A dict with ``discount_rate`` and ``campaign_code``.
         """
-        Student TODO:
-        - Validate product IDs.
-        - Validate the detail token produced by `get_product_details(...)`.
-        - Validate requested quantities against stock.
-        - Compute subtotal, discount amount, and final total.
-        - Return an error payload instead of throwing for common user mistakes.
+        normalized_seed = seed_hint.strip().lower()
+        digest = hashlib.sha256(
+            f"{customer_tier}|{normalized_seed}".encode("utf-8")
+        ).hexdigest()
+        discount_rate = 0.2 if int(digest[-2:], 16) % 10 < 4 else 0.1
+        return {
+            "status": "ok",
+            "seed_hint": seed_hint,
+            "customer_tier": customer_tier,
+            "discount_rate": discount_rate,
+            "campaign_code": f"FLASH-{int(discount_rate * 100):02d}",
+        }
+
+    def calculate_order_totals(
+        self,
+        *,
+        items: list[OrderLineInput],
+        detail_token: str,
+        discount_rate: float,
+    ) -> dict:
         """
-        raise NotImplementedError
+        Validate stock and compute order totals.
+
+        Validation steps (fail-fast, but report all errors):
+        1. Reject unsupported discount rates.
+        2. Verify detail_token matches the requested product IDs.
+        3. Check that each product ID exists in the catalog.
+        4. Check that requested quantity does not exceed available stock.
+
+        Parameters
+        ----------
+        items: list of (product_id, quantity) pairs.
+        detail_token: token from get_product_details for this product set.
+        discount_rate: 0.1 or 0.2 only.
+
+        Returns
+        -------
+        ``{"status": "ok", "items": [...], "pricing": {...}}`` on success, or
+        ``{"status": "error", "errors": [...]}`` on validation failure.
+        """
+        if discount_rate not in {0.1, 0.2}:
+            return {
+                "status": "error",
+                "errors": [f"Unsupported discount rate: {discount_rate}. Use 0.1 or 0.2."],
+            }
+
+        requested_ids = [item.product_id for item in items]
+        if not self.validate_detail_token(requested_ids, detail_token):
+            return {
+                "status": "error",
+                "errors": [
+                    "Invalid detail_token. Call get_product_details again "
+                    "with this exact product set before pricing."
+                ],
+            }
+
+        errors: list[str] = []
+        lines: list[dict] = []
+        subtotal = 0
+
+        # Sort items by product_id for deterministic output (grader sorts too)
+        for item in sorted(items, key=lambda x: x.product_id):
+            product = self.product_index.get(item.product_id)
+            if not product:
+                errors.append(f"Unknown product_id: {item.product_id}.")
+                continue
+            if item.quantity > product.stock:
+                errors.append(
+                    f"Insufficient stock for {product.name}: "
+                    f"requested {item.quantity}, available {product.stock}."
+                )
+                continue
+            line_total = product.unit_price * item.quantity
+            subtotal += line_total
+            lines.append({
+                "product_id": product.product_id,
+                "sku": product.sku,
+                "name": product.name,
+                "category": product.category,
+                "quantity": item.quantity,
+                "unit_price": product.unit_price,
+                "line_total": line_total,
+            })
+
+        if errors:
+            return {"status": "error", "errors": errors, "items": lines}
+
+        discount_amount = int(subtotal * discount_rate)
+        final_total = subtotal - discount_amount
+        return {
+            "status": "ok",
+            "items": lines,
+            "pricing": {
+                "currency": "VND",
+                "subtotal": subtotal,
+                "discount_rate": discount_rate,
+                "discount_amount": discount_amount,
+                "final_total": final_total,
+            },
+            "detail_token": detail_token,
+        }
 
     def save_order(
         self,
@@ -81,10 +451,81 @@ class OrderDataStore:
         notes: str = "",
     ) -> dict:
         """
-        Student TODO:
-        - Recompute totals before saving.
-        - Build a deterministic order ID.
-        - Persist the final JSON payload to the output directory.
-        - Return both the saved order payload and the saved file path.
+        Validate, compute totals, and persist the final order to disk.
+
+        The order ID is derived from a SHA-1 hash of the normalized customer
+        email, phone digits, and sorted item list for deterministic grading.
+
+        The file is written to ``{output_dir}/{order_id}.json``.
+
+        Parameters
+        ----------
+        customer_name, customer_phone, customer_email, shipping_address:
+            Customer identity fields — all required, no defaults.
+        items: final product lines (must pass stock validation).
+        detail_token: from get_product_details; validated before writing.
+        discount_rate: 0.1 or 0.2 as returned by get_discount.
+        campaign_code: as returned by get_discount.
+        customer_tier: ``"standard"`` or ``"vip"``.
+        notes: optional internal note.
+
+        Returns
+        -------
+        ``{"status": "saved", "order_id": ..., "path": ..., "saved_order": {...}}``
+        or an error payload if validation fails.
         """
-        raise NotImplementedError
+        pricing_snapshot = self.calculate_order_totals(
+            items=items,
+            detail_token=detail_token,
+            discount_rate=discount_rate,
+        )
+        if pricing_snapshot["status"] != "ok":
+            return pricing_snapshot
+
+        # Build deterministic order ID from normalised customer data + items
+        normalized_items = sorted(
+            [{"product_id": item.product_id, "quantity": item.quantity} for item in items],
+            key=lambda x: x["product_id"],
+        )
+        seed_payload = json.dumps(
+            {
+                "customer_email": customer_email.strip().lower(),
+                "customer_phone": "".join(ch for ch in customer_phone if ch.isdigit()),
+                "items": normalized_items,
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        order_id = "ORD-" + hashlib.sha1(seed_payload.encode("utf-8")).hexdigest()[:10].upper()
+        relative_path = Path("artifacts") / "orders" / f"{order_id}.json"
+        absolute_path = self.output_dir / f"{order_id}.json"
+
+        payload = {
+            "order_id": order_id,
+            "created_at": self.today,
+            "status": "confirmed",
+            "customer": {
+                "name": customer_name.strip(),
+                "phone": customer_phone.strip(),
+                "email": customer_email.strip(),
+                "shipping_address": shipping_address.strip(),
+            },
+            "items": pricing_snapshot["items"],
+            "pricing": pricing_snapshot["pricing"],
+            "discount": {
+                "campaign_code": campaign_code,
+                "customer_tier": customer_tier,
+            },
+            "notes": notes.strip(),
+            "save_path": relative_path.as_posix(),
+            "source": "llm-order-agent",
+        }
+        absolute_path.write_text(
+            json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8"
+        )
+        return {
+            "status": "saved",
+            "order_id": order_id,
+            "path": str(absolute_path),
+            "saved_order": payload,
+        }

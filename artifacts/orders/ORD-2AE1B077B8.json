@@ -1,0 +1,36 @@
+{
+  "order_id": "ORD-2AE1B077B8",
+  "created_at": "2026-06-01",
+  "status": "confirmed",
+  "customer": {
+    "name": "Trần Hoàng Anh",
+    "phone": "0982345678",
+    "email": "hoanganh@example.com",
+    "shipping_address": "102 Lê Văn Sỹ, Phú Nhuận, TP.HCM"
+  },
+  "items": [
+    {
+      "product_id": "LT-001",
+      "sku": "ROG-G14-2026",
+      "name": "ASUS ROG Zephyrus G14",
+      "category": "laptop",
+      "quantity": 1,
+      "unit_price": 32900000,
+      "line_total": 32900000
+    }
+  ],
+  "pricing": {
+    "currency": "VND",
+    "subtotal": 32900000,
+    "discount_rate": 0.2,
+    "discount_amount": 6580000,
+    "final_total": 26320000
+  },
+  "discount": {
+    "campaign_code": "FLASH-20",
+    "customer_tier": "standard"
+  },
+  "notes": "",
+  "save_path": "artifacts/orders/ORD-2AE1B077B8.json",
+  "source": "llm-order-agent"
+}

@@ -1,3 +1,16 @@
+"""
+schemas.py — Pydantic models and dataclasses for the OrderDesk agent.
+
+This module defines:
+- Input schemas for each of the five agent tools (used for strict validation)
+- ``AgentResult`` — the structured return type of ``run_agent``
+- ``ToolCallRecord`` — a record of a single tool invocation
+- ``ProductRecord`` — internal representation of a catalog entry
+- ``OrderLineInput`` — a single order line item
+
+All models use ``Field`` descriptions which are forwarded to the LLM as
+part of the tool schema, helping guide accurate tool usage.
+"""
 from __future__ import annotations
 
 from typing import Any
@@ -6,6 +19,8 @@ from pydantic import BaseModel, Field
 
 
 class ProductRecord(BaseModel):
+    """Internal representation of a single product from the catalog JSON."""
+
     product_id: str
     sku: str
     name: str
@@ -19,11 +34,15 @@ class ProductRecord(BaseModel):
 
 
 class OrderLineInput(BaseModel):
+    """A single product line to include in an order or totals calculation."""
+
     product_id: str = Field(..., description="Stable product ID from the product catalog, for example LT-001.")
     quantity: int = Field(..., ge=1, description="Requested quantity. Must be at least 1.")
 
 
 class ListProductsInput(BaseModel):
+    """Input schema for the ``list_products`` tool."""
+
     query: str | None = Field(default=None, description="Free-text search query using product names, brands, or features.")
     category: str | None = Field(default=None, description="Optional category filter such as laptop, monitor, or mouse.")
     max_unit_price: int | None = Field(default=None, ge=0, description="Optional maximum unit price in VND.")
@@ -36,6 +55,8 @@ class ListProductsInput(BaseModel):
 
 
 class ProductDetailInput(BaseModel):
+    """Input schema for the ``get_product_details`` tool."""
+
     product_ids: list[str] = Field(
         ...,
         min_length=1,
@@ -44,6 +65,8 @@ class ProductDetailInput(BaseModel):
 
 
 class DiscountInput(BaseModel):
+    """Input schema for the ``get_discount`` tool."""
+
     seed_hint: str = Field(
         ...,
         description="Stable seed used to simulate a random campaign. Prefer customer email; fallback to phone.",
@@ -52,6 +75,8 @@ class DiscountInput(BaseModel):
 
 
 class CalculateTotalsInput(BaseModel):
+    """Input schema for the ``calculate_order_totals`` tool."""
+
     items: list[OrderLineInput] = Field(
         ...,
         min_length=1,
@@ -65,6 +90,8 @@ class CalculateTotalsInput(BaseModel):
 
 
 class SaveOrderInput(BaseModel):
+    """Input schema for the ``save_order`` tool — the final step."""
+
     customer_name: str = Field(..., description="Customer full name.")
     customer_phone: str = Field(..., description="Customer phone number.")
     customer_email: str = Field(..., description="Customer email address.")
@@ -78,12 +105,35 @@ class SaveOrderInput(BaseModel):
 
 
 class ToolCallRecord(BaseModel):
+    """Records a single tool invocation made by the agent during a run."""
+
     name: str
     args: dict[str, Any] = Field(default_factory=dict)
     output: str = ""
 
 
 class AgentResult(BaseModel):
+    """
+    Structured result returned by ``run_agent``.
+
+    Attributes
+    ----------
+    query:
+        The original user query.
+    final_answer:
+        The agent's final human-readable response in Vietnamese.
+    tool_calls:
+        Ordered list of tool invocations made during the run.
+    provider:
+        LLM provider used (google, qwen, ollama).
+    model_name:
+        Specific model name if overridden; None to use default from env.
+    saved_order:
+        The full order JSON payload if an order was saved; None otherwise.
+    saved_order_path:
+        POSIX relative path to the saved JSON file; None if no order was saved.
+    """
+
     query: str
     final_answer: str
     tool_calls: list[ToolCallRecord] = Field(default_factory=list)
